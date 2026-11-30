@@ -14,6 +14,9 @@ type Upload2COption struct {
 	Ctx        context.Context
 	RetryTimes int
 	OnRetry    func(err error, fileName string, partIndex int64, finishedSize int64)
+	// OnPartDone reports the wall-clock time of each completed part, so a caller
+	// can tell a slow network apart from slow bookkeeping around the upload.
+	OnPartDone func(partIndex, partSize int64, elapsed time.Duration)
 }
 
 type Upload2CFile struct {
@@ -62,7 +65,10 @@ func (w *WoClient) Upload2C(spaceType string, file Upload2CFile, targetDirId str
 		return "", err
 	}
 	uploadURL := zoneURL + "/openapi/client/" + KeyUpload2C
-	totalPart := file.Size / DefaultPartSize
+	// Ceiling division: truncating meant a 30 MiB file was announced as 3 parts
+	// (8+8+14 MiB), so the last request carried a part larger than the declared
+	// size and the server had to re-derive the layout.
+	totalPart := (file.Size + DefaultPartSize - 1) / DefaultPartSize
 	if totalPart == 0 {
 		totalPart = 1
 	}
@@ -97,6 +103,7 @@ func (w *WoClient) Upload2C(spaceType string, file Upload2CFile, targetDirId str
 		}
 		formData["partSize"] = strconv.FormatInt(partSize, 10)
 		formData["partIndex"] = strconv.FormatInt(partIndex, 10)
+		partStarted := time.Now()
 		err := w.uploadPart(opt.Ctx, uploadURL, file, formData, partIndex, partSize, &resp)
 		if err != nil {
 			for i := 0; i < opt.RetryTimes; i++ {
@@ -124,6 +131,9 @@ func (w *WoClient) Upload2C(spaceType string, file Upload2CFile, targetDirId str
 		}
 		if resp.Data.Fid != "" {
 			fid = resp.Data.Fid
+		}
+		if opt.OnPartDone != nil {
+			opt.OnPartDone(partIndex, partSize, time.Since(partStarted))
 		}
 		finishedSize += partSize
 		if opt.OnProgress != nil {
